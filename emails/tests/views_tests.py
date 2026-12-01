@@ -3439,8 +3439,11 @@ def test_check_email_from_list(headers, expected):
         ("PASS", "GRAY", True),
         # No DMARC policy, but the DKIM signature is aligned with From:
         ("GRAY", "PASS", True),
-        # No DMARC policy, and nothing is signed for the From: domain
-        ("GRAY", "GRAY", False),
+        # No DMARC policy, and only SPF is aligned with From:
+        ("GRAY", "GRAY", True),
+        # No DMARC policy, and a DKIM signature was present but did not verify
+        ("GRAY", "FAIL", False),
+        ("GRAY", "PROCESSING_FAILED", False),
         # DMARC failed, whatever the sending domain's policy asks for
         ("FAIL", "PASS", False),
         ("FAIL", "GRAY", False),

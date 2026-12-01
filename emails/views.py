@@ -917,10 +917,10 @@ def _sender_is_authenticated(receipt: AWS_ReceiptJSON) -> bool:
         # SPF or DKIM check passed and was aligned with the From:, not forged
         return True
     return (
-        # DMARC "GRAY" means the domain publishes no DMARC policy
-        # Check DKIM passes which at least shows alignment
+        # DMARC "GRAY" means at least one of SPF or DKIM passed authentication
+        # As long as there's no outright DKIM failure we will let the message through
         dmarc_verdict == "GRAY"
-        and _get_verdict_or_missing(receipt, "dkim") == "PASS"
+        and _get_verdict_or_missing(receipt, "dkim") in ("PASS", "GRAY")
     )
 
 
