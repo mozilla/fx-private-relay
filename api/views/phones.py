@@ -647,7 +647,7 @@ def _log_sms_exception(
     context = sms_exception.error_context()
     context["phone_provider"] = phone_provider
     context["fxa_id"] = real_phone.user.profile.metrics_fxa_id
-    info_logger.info(sms_exception.default_code, context)
+    info_logger.info(sms_exception.default_code, extra=context)
 
 
 def _get_user_error_message(
@@ -769,7 +769,12 @@ def inbound_sms(request):
             except TwilioRestException as e:
                 logger.error(
                     "Twilio failed to send reply",
-                    {"code": e.code, "http_status_code": e.status, "msg": e.msg},
+                    extra={
+                        "code": e.code,
+                        "http_status_code": e.status,
+                        # Not "msg": LogRecord reserves that name
+                        "twilio_msg": e.msg,
+                    },
                 )
             if success:
                 relay_number.remaining_texts -= 1
@@ -807,15 +812,25 @@ def inbound_sms(request):
         if e.code == 21610:
             # User has opted out with "STOP"
             # TODO: Mark RealPhone as unsubscribed?
-            context = {"code": e.code, "http_status_code": e.status, "msg": e.msg}
+            context = {
+                "code": e.code,
+                "http_status_code": e.status,
+                # Not "msg": LogRecord reserves that name
+                "twilio_msg": e.msg,
+            }
             context["fxa_id"] = real_phone.user.profile.metrics_fxa_id
-            info_logger.info("User has blocked their Relay number", context)
+            info_logger.info("User has blocked their Relay number", extra=context)
             result = "BLOCKED"
         else:
             result = "FAILED"
             logger.error(
                 "Twilio failed to forward message",
-                {"code": e.code, "http_status_code": e.status, "msg": e.msg},
+                extra={
+                    "code": e.code,
+                    "http_status_code": e.status,
+                    # Not "msg": LogRecord reserves that name
+                    "twilio_msg": e.msg,
+                },
             )
     if result == "SUCCESS":
         relay_number.remaining_texts -= 1
