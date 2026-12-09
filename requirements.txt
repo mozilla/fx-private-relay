@@ -1,4 +1,4 @@
-boto3==1.44.10
+boto3==1.44.15
 codetiming==1.4.0
 cryptography==50.0.2
 Django==6.1.4
@@ -49,9 +49,9 @@ black==26.10.1
 ruff==0.17.6
 
 # type hinting
-boto3-stubs==1.44.10
+boto3-stubs==1.44.15
 botocore-stubs==1.43.126
-mypy-boto3-s3==1.44.6
+mypy-boto3-s3==1.44.14
 django-stubs==6.1.2
 djangorestframework-stubs==3.18.1
 mypy-boto3-ses==1.44.0
