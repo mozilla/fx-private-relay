@@ -1096,7 +1096,7 @@ def _convert_to_forwarded_email(
         raise TypeError("email must be type EmailMessage")
 
     # Replace headers in the original email
-    header_issues = _replace_headers(email, headers)
+    header_issues = _replace_headers(email, headers, preserve_received=True)
 
     # Find and replace text content
     text_body = email.get_body("plain")
@@ -1160,7 +1160,7 @@ def _convert_to_forwarded_email(
 
 
 def _replace_headers(
-    email: EmailMessage, headers: OutgoingHeaders
+    email: EmailMessage, headers: OutgoingHeaders, preserve_received: bool = False
 ) -> EmailHeaderIssues:
     """
     Replace the headers in email with new headers.
@@ -1214,6 +1214,7 @@ def _replace_headers(
     # Collect headers that will not be forwarded, and the kept headers that appear
     # more than once. SES rejects the whole message when a header it parses, such as
     # MIME-Version or Content-Type, is duplicated, so only the first copy is kept.
+    # Received headers are only retained for inbound forwarding, never external replies.
     first_kept: dict[str, str] = {}
     duplicate_counts: dict[str, int] = {}
     for header in email.keys():
@@ -1222,21 +1223,33 @@ def _replace_headers(
             # The replacement loop below deletes every copy and writes one new value
             continue
         if header_lower in to_drop or (
-            header_lower != "mime-version" and not header_lower.startswith("content-")
+            header_lower != "mime-version"
+            and not header_lower.startswith("content-")
+            and (header_lower != "received" or not preserve_received)
         ):
             # A header already in to_drop was dropped for its line breaks, so this
             # copy goes as well, even if this copy is safe on its own
             to_drop.add(header_lower)
-        elif header_lower in first_kept:
-            duplicate_counts[header_lower] = duplicate_counts.get(header_lower, 0) + 1
-        else:
-            line_break_issue = _header_line_break_issue(email, header)
-            if line_break_issue is None:
-                # For duplicates without dangerous values, only keep the first copy
-                first_kept[header_lower] = header
+            continue
+
+        if header_lower in first_kept:
+            if header_lower == "received" and preserve_received:
+                continue
+            if header_lower == "mime-version" or header_lower.startswith("content-"):
+                duplicate_counts[header_lower] = (
+                    duplicate_counts.get(header_lower, 0) + 1
+                )
             else:
-                issues.append(line_break_issue)
                 to_drop.add(header_lower)
+            continue
+
+        line_break_issue = _header_line_break_issue(email, header)
+        if line_break_issue is not None:
+            issues.append(line_break_issue)
+            to_drop.add(header_lower)
+            continue
+
+        first_kept[header_lower] = header
 
     # Drop headers that should be dropped
     # Note that del applies to any casing in EmailMessage implementation
