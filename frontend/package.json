@@ -62,7 +62,7 @@
     "license-checker": "^25.0.1",
     "lint-staged": "^17.6.0",
     "next": "^16.4.6",
-    "prettier": "3.9.10",
+    "prettier": "3.10.1",
     "raw-loader": "^4.0.2",
     "sass": "^1.108.2",
     "stylelint": "^18.1.0",
