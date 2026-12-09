@@ -38,7 +38,7 @@ twilio==9.13.0
 vobject==0.9.9
 
 # tests
-coverage==7.17.5
+coverage==7.18.0
 model-bakery==1.25.0
 pytest-cov==7.1.0
 pytest-django==4.14.0
