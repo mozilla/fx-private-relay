@@ -550,10 +550,15 @@ EmailDroppedReason = Literal[
     "auto_block_spam",  # Email identified as spam, user has the auto_block_spam flag
     "dmarc_reject_failed",  # Email failed DMARC check with a reject policy
     "hard_bounce_pause",  # The user recently had a hard bounce
-    "soft_bounce_pause",  # The user recently has a soft bounce
-    "abuse_flag",  # The user exceeded an abuse limit, like mails forwarded
-    "user_deactivated",  # The user account is deactivated
-    "reply_requires_premium",  # The email is a reply from a free user
+    "soft_bounce_pause",  # The user recently had a soft bounce
+    "abuse_flag",  # The mask owner exceeded an abuse limit, like mails forwarded
+    "user_deactivated",  # The mask owner's account is deactivated
+    # A reply needs premium: the mask owner already used their one free reply,
+    # or an outside sender replied to a free user's mask
+    "reply_requires_premium",
+    # A reply to the replies address whose From: is not the mask owner's
+    # account email, even after removing +tags and ignoring case
+    "reply_sender_not_mask_owner",
     "reply_not_authenticated",  # The reply's sender failed email authentication
     "content_missing",  # Could not load the email from storage
     "error_from_header",  # Error generating the From: header, retryable
@@ -719,9 +724,12 @@ def _handle_received(message_json: AWS_SNSMessageJSON) -> HttpResponse:
             log_email_dropped(reason="reply_not_authenticated", mask=user_address)
             return HttpResponse("Reply sender is not authenticated", status=403)
         # make sure the relay user is premium
-        if not _reply_allowed(from_address, to_address, reply_record, message_id):
-            log_email_dropped(reason="reply_requires_premium", mask=user_address)
-            return HttpResponse("Relay replies require a premium account", status=403)
+        drop_reason = _get_reply_drop_reason(
+            from_address, to_address, reply_record, message_id
+        )
+        if drop_reason:
+            log_email_dropped(reason=drop_reason, mask=user_address)
+            return HttpResponse(REPLY_DROP_MESSAGES[drop_reason], status=403)
     except (ReplyHeadersNotFound, Reply.DoesNotExist):
         # if there's no In-Reply-To header, or the In-Reply-To value doesn't
         # match a Reply record, continue to treat this as a regular email from
@@ -1434,8 +1442,8 @@ def _build_reply_requires_premium_email(
     message_id: str | None,
     decrypted_metadata: dict[str, Any] | None,
 ) -> EmailMessage:
-    # If we haven't forwarded a first reply for this user yet, _reply_allowed
-    # will forward.  So, tell the user we forwarded it.
+    # If we haven't forwarded a first reply for this user yet,
+    # _get_reply_drop_reason allows it. So, tell the user we forwarded it.
     forwarded = not reply_record.address.user.profile.forwarded_first_reply
     sender: str | None = ""
     if decrypted_metadata is not None:
@@ -1481,8 +1489,8 @@ def _send_reply_requires_premium_email(
             destination_address=from_address,
             message=msg,
         )
-        # If we haven't forwarded a first reply for this user yet, _reply_allowed will.
-        # So, updated the DB.
+        # If we haven't forwarded a first reply for this user yet,
+        # _get_reply_drop_reason allows it. So, update the DB.
         _set_forwarded_first_reply(reply_record.address.user.profile)
     except ClientError as e:
         logger.error("reply_not_allowed_ses_client_error", extra=e.response["Error"])
@@ -1528,39 +1536,63 @@ def _drop_unauthenticated_reply(
     return enforced
 
 
-def _reply_allowed(
-    from_address, to_address, reply_record, message_id=None, decrypted_metadata=None
-):
+ReplyDropReason = Literal[
+    "reply_requires_premium",
+    "reply_sender_not_mask_owner",
+    "user_deactivated",
+    "abuse_flag",
+]
+
+REPLY_DROP_MESSAGES: dict[ReplyDropReason, str] = {
+    "reply_requires_premium": "Relay replies require a premium account",
+    "reply_sender_not_mask_owner": "Reply sender is not the mask owner",
+    "user_deactivated": "Account is deactivated.",
+    "abuse_flag": "Address is temporarily disabled.",
+}
+
+
+def _get_reply_drop_reason(
+    from_address: str,
+    to_address: str,
+    reply_record: Reply,
+    message_id: str | None = None,
+    decrypted_metadata: dict[str, Any] | None = None,
+) -> ReplyDropReason | None:
+    """Return why the reply should be dropped, or None if it can be sent."""
     if _from_claims_mask_owner(from_address, reply_record):
         # This is a Relay user replying to an external sender;
-
         if not reply_record.profile.user.is_active:
-            return False
-
+            return "user_deactivated"
         if reply_record.profile.is_flagged:
-            return False
-
+            return "abuse_flag"
         if reply_record.owner_has_premium:
-            return True
+            return None
 
-        # if we haven't forwarded a first reply for this user, return True to allow
-        # this first reply
+        # if we haven't forwarded a first reply for this user, allow this first reply
         allow_first_reply = not reply_record.address.user.profile.forwarded_first_reply
         _send_reply_requires_premium_email(
             from_address, reply_record, message_id, decrypted_metadata
         )
-        return allow_first_reply
+        return None if allow_first_reply else "reply_requires_premium"
     else:
-        # The From: is not a Relay user, so make sure this is a reply *TO* a
-        # premium Relay user
+        # The From: is not the mask owner's account email. Allow it only if
+        # it is an outside sender replying to a premium user's mask.
         try:
             address = _get_address(to_address)
+
+            if not address.user.is_active:
+                return "user_deactivated"
             if address.user.profile.has_premium:
-                return True
+                return None
         except ObjectDoesNotExist:
-            return False
+            # The To: is Relay's reply address (replies@relay.firefox.com, the
+            # Reply-To on forwarded emails), not a mask. So this sender (the
+            # From: address) is replying from a different address than the mask
+            # owner's account email (e.g. account is alice@gmail.com, reply was
+            # from alice@icloud.com).
+            return "reply_sender_not_mask_owner"
     incr_if_enabled("free_user_reply_attempt", 1)
-    return False
+    return "reply_requires_premium"
 
 
 def _handle_reply(
@@ -1603,11 +1635,12 @@ def _handle_reply(
     if _drop_unauthenticated_reply(from_address, reply_record, message_json["receipt"]):
         log_email_dropped(reason="reply_not_authenticated", mask=address, is_reply=True)
         return HttpResponse("Reply sender is not authenticated", status=403)
-    if not _reply_allowed(
+    drop_reason = _get_reply_drop_reason(
         from_address, to_address, reply_record, message_id, decrypted_metadata
-    ):
-        log_email_dropped(reason="reply_requires_premium", mask=address, is_reply=True)
-        return HttpResponse("Relay replies require a premium account", status=403)
+    )
+    if drop_reason:
+        log_email_dropped(reason=drop_reason, mask=address, is_reply=True)
+        return HttpResponse(REPLY_DROP_MESSAGES[drop_reason], status=403)
 
     outbound_from_address = address.full_address
     incr_if_enabled("reply_email", 1)

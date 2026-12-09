@@ -949,7 +949,7 @@ class SNSNotificationIncomingTest(SNSNotificationTestBase):
     @override_settings(STATSD_ENABLED=True)
     def test_spoofed_reply_to_mask_only_logged_when_not_enforced(self) -> None:
         """Without the flag, the spoofed email is logged but still forwarded."""
-        # _reply_allowed requires premium for a reply from the mask owner
+        # _get_reply_drop_reason requires premium for a reply from the mask owner
         self.ra.user = self.premium_user
         self.ra.save()
 
@@ -962,6 +962,79 @@ class SNSNotificationIncomingTest(SNSNotificationTestBase):
         mm.assert_incr_once("reply_sender_not_authenticated", tags=["enforced:false"])
         self.ra.refresh_from_db()
         assert self.ra.num_forwarded == 1
+
+    def reply_to_mask(self, from_address: str) -> AWS_SNSMessageJSON:
+        """Return an authenticated notification to the mask that is a reply."""
+        in_reply_to = "<a-reply-to-the-mask@mail.example.com>"
+        lookup_key, _ = derive_reply_keys(get_message_id_bytes(in_reply_to))
+        baker.make(Reply, relay_address=self.ra, lookup=b64_lookup_key(lookup_key))
+
+        body = deepcopy(EMAIL_SNS_BODIES["single_recipient"])
+        message = json.loads(body["Message"])
+        message["mail"]["commonHeaders"]["from"] = [from_address]
+        message["mail"]["headers"].append({"name": "In-Reply-To", "value": in_reply_to})
+        body["Message"] = json.dumps(message)
+        return body
+
+    @override_settings(STATSD_ENABLED=True)
+    def test_outside_reply_to_free_user_mask(self) -> None:
+        """An outside sender's reply to a free user's mask needs premium."""
+        with self.assertLogs(INFO_LOG) as caplog, MetricsMock() as mm:
+            response = _sns_notification(self.reply_to_mask("fan@external.com"))
+        assert response.status_code == 403
+        assert response.content == b"Relay replies require a premium account"
+        self.mock_send_raw_email.assert_not_called()
+        assert_log_email_dropped(caplog, "reply_requires_premium", self.ra)
+        mm.assert_incr_once("free_user_reply_attempt")
+
+    def test_outside_reply_to_premium_user_mask_is_forwarded(self) -> None:
+        self.ra.user = self.premium_user
+        self.ra.save()
+        response = _sns_notification(self.reply_to_mask("fan@external.com"))
+        assert response.status_code == 200
+        self.mock_send_raw_email.assert_called_once()
+
+    def assert_outside_reply_to_deactivated_owner_dropped(self) -> None:
+        self.ra.user.is_active = False
+        self.ra.user.save()
+        with self.assertLogs(INFO_LOG) as caplog, MetricsMock() as mm:
+            response = _sns_notification(self.reply_to_mask("fan@external.com"))
+        assert response.status_code == 403
+        assert response.content == b"Account is deactivated."
+        self.mock_send_raw_email.assert_not_called()
+        assert_log_email_dropped(caplog, "user_deactivated", self.ra)
+        mm.assert_not_incr("free_user_reply_attempt")
+
+    @override_settings(STATSD_ENABLED=True)
+    def test_outside_reply_to_deactivated_premium_user_mask(self) -> None:
+        """A deactivated premium user is not logged as needing premium."""
+        self.ra.user = self.premium_user
+        self.ra.save()
+        self.assert_outside_reply_to_deactivated_owner_dropped()
+
+    @override_settings(STATSD_ENABLED=True)
+    def test_outside_reply_to_deactivated_free_user_mask(self) -> None:
+        self.assert_outside_reply_to_deactivated_owner_dropped()
+
+    def test_owner_reply_to_mask_when_deactivated(self) -> None:
+        self.user.is_active = False
+        self.user.save()
+        with self.assertLogs(INFO_LOG) as caplog:
+            response = _sns_notification(self.reply_to_mask(self.user.email))
+        assert response.status_code == 403
+        assert response.content == b"Account is deactivated."
+        self.mock_send_raw_email.assert_not_called()
+        assert_log_email_dropped(caplog, "user_deactivated", self.ra)
+
+    def test_owner_reply_to_mask_when_flagged(self) -> None:
+        self.profile.last_account_flagged = datetime.now(UTC)
+        self.profile.save()
+        with self.assertLogs(INFO_LOG) as caplog:
+            response = _sns_notification(self.reply_to_mask(self.user.email))
+        assert response.status_code == 403
+        assert response.content == b"Address is temporarily disabled."
+        self.mock_send_raw_email.assert_not_called()
+        assert_log_email_dropped(caplog, "abuse_flag", self.ra)
 
 
 class SNSNotificationRepliesTest(SNSNotificationTestBase):
@@ -1160,13 +1233,96 @@ class SNSNotificationRepliesTest(SNSNotificationTestBase):
         self.mock_send_raw_email.assert_called_once()
         mm.assert_not_incr("reply_sender_not_authenticated")
 
-    @patch("emails.views._reply_allowed")
-    def test_reply_not_allowed(self, mocked_reply_allowed: Mock) -> None:
-        mocked_reply_allowed.return_value = False
+    @patch("emails.views._get_reply_drop_reason")
+    def test_reply_not_allowed(self, mocked_get_reply_drop_reason: Mock) -> None:
+        mocked_get_reply_drop_reason.return_value = "reply_requires_premium"
         with self.assertLogs(INFO_LOG) as caplog:
             response = _sns_notification(EMAIL_SNS_BODIES["s3_stored_replies"])
         assert response.status_code == 403
         assert response.content == b"Relay replies require a premium account"
+        self.assert_log_reply_email_dropped(caplog, "reply_requires_premium")
+
+    def reply_body_from(self, from_address: str) -> AWS_SNSMessageJSON:
+        """Return the reply notification with a different From: address."""
+        body = deepcopy(EMAIL_SNS_BODIES["s3_stored_replies"])
+        body["Message"] = body["Message"].replace(
+            "Sender Name <source@sender.com>", f"Sender Name <{from_address}>"
+        )
+        return body
+
+    def remove_premium(self) -> None:
+        sa = SocialAccount.objects.get(user=self.user)
+        sa.extra_data["subscriptions"] = []
+        sa.save()
+
+    def test_reply_from_tagged_owner_address_is_sent(self) -> None:
+        """A +tag on the mask owner's address does not block the reply."""
+        self.mock_get_content.return_value = create_email_from_notification(
+            EMAIL_SNS_BODIES["s3_stored_replies"], text="this is a text reply"
+        )
+        response = _sns_notification(self.reply_body_from("source+tag@sender.com"))
+        assert response.status_code == 200
+        self.mock_send_raw_email.assert_called_once()
+
+    @override_settings(STATSD_ENABLED=True)
+    def test_reply_from_address_not_mask_owner(self) -> None:
+        """A reply sent from a different address of a premium user is dropped."""
+        self.mock_get_content.side_effect = FAIL_TEST_IF_CALLED
+        with self.assertLogs(INFO_LOG) as caplog, MetricsMock() as mm:
+            response = _sns_notification(self.reply_body_from("source@icloud.com"))
+        assert response.status_code == 403
+        assert response.content == b"Reply sender is not the mask owner"
+        self.mock_send_raw_email.assert_not_called()
+        self.assert_log_reply_email_dropped(caplog, "reply_sender_not_mask_owner")
+        mm.assert_not_incr("free_user_reply_attempt")
+
+    def test_reply_from_deactivated_owner(self) -> None:
+        self.user.is_active = False
+        self.user.save()
+        self.mock_get_content.side_effect = FAIL_TEST_IF_CALLED
+        with self.assertLogs(INFO_LOG) as caplog:
+            response = _sns_notification(EMAIL_SNS_BODIES["s3_stored_replies"])
+        assert response.status_code == 403
+        assert response.content == b"Account is deactivated."
+        self.mock_send_raw_email.assert_not_called()
+        self.assert_log_reply_email_dropped(caplog, "user_deactivated")
+
+    def test_reply_from_flagged_owner(self) -> None:
+        self.user.profile.last_account_flagged = datetime.now(UTC)
+        self.user.profile.save()
+        self.mock_get_content.side_effect = FAIL_TEST_IF_CALLED
+        with self.assertLogs(INFO_LOG) as caplog:
+            response = _sns_notification(EMAIL_SNS_BODIES["s3_stored_replies"])
+        assert response.status_code == 403
+        assert response.content == b"Address is temporarily disabled."
+        self.mock_send_raw_email.assert_not_called()
+        self.assert_log_reply_email_dropped(caplog, "abuse_flag")
+
+    def test_first_reply_from_free_owner_is_sent(self) -> None:
+        """A free user's first reply is sent, along with the premium upsell."""
+        self.remove_premium()
+        self.mock_get_content.return_value = create_email_from_notification(
+            EMAIL_SNS_BODIES["s3_stored_replies"], text="this is a text reply"
+        )
+        response = _sns_notification(EMAIL_SNS_BODIES["s3_stored_replies"])
+        assert response.status_code == 200
+        assert self.mock_send_raw_email.call_count == 2
+        self.user.profile.refresh_from_db()
+        assert self.user.profile.forwarded_first_reply
+
+    def test_second_reply_from_free_owner(self) -> None:
+        """After the first reply, a free user's reply is dropped with an upsell."""
+        self.remove_premium()
+        self.user.profile.forwarded_first_reply = True
+        self.user.profile.save()
+        self.mock_get_content.side_effect = FAIL_TEST_IF_CALLED
+        with self.assertLogs(INFO_LOG) as caplog:
+            response = _sns_notification(EMAIL_SNS_BODIES["s3_stored_replies"])
+        assert response.status_code == 403
+        assert response.content == b"Relay replies require a premium account"
+        self.mock_send_raw_email.assert_called_once()
+        raw_message = self.mock_send_raw_email.call_args[1]["RawMessage"]["Data"]
+        assert "Replies are not included with your free account" in raw_message
         self.assert_log_reply_email_dropped(caplog, "reply_requires_premium")
 
     def test_get_message_content_from_s3_not_found(self) -> None:
@@ -2449,15 +2605,15 @@ class SNSNotificationValidUserEmailsInS3Test(TestCase):
         assert response.content == b"Account is deactivated."
         self.assert_log_incoming_email_dropped(caplog, "user_deactivated")
 
-    @patch("emails.views._reply_allowed")
+    @patch("emails.views._get_reply_drop_reason")
     @patch("emails.views._get_reply_record_from_lookup_key")
     def test_reply_not_allowed_email_in_s3_deleted(
-        self, mocked_reply_record: Mock, mocked_reply_allowed: Mock
+        self, mocked_reply_record: Mock, mocked_get_reply_drop_reason: Mock
     ) -> None:
         # external user sending a reply to Relay user
         # where the replies were being exchanged but now the user
         # no longer has the premium subscription
-        mocked_reply_allowed.return_value = False
+        mocked_get_reply_drop_reason.return_value = "reply_requires_premium"
 
         # Mock the reply record to have the same user as the address (MPP-4633 fix)
         mock_reply = Mock()
