@@ -298,8 +298,6 @@ describe("MyApp component", () => {
   it("handles MSW mock API initialization based on NEXT_PUBLIC_MOCK_API", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     delete (global as any).URLSearchParams;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    delete (global as any).document;
 
     process.env.NEXT_PUBLIC_MOCK_API = "true";
     render(<MyApp {...defaultAppProps} />);
