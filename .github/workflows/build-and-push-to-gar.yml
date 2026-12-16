@@ -37,7 +37,7 @@ jobs:
       contents: read
       id-token: write
     # version 6.2.3
-    uses: mozilla/deploy-actions/.github/workflows/build-and-push.yml@d57875ce343a114e5287b8033a8590e4d473dffe
+    uses: mozilla/deploy-actions/.github/workflows/build-and-push.yml@11ebcff80de7f34b74d827d1a43d983f69498fed
     with:
       image_name: fx-private-relay
       gar_name: ${{ vars.GCP_MOZCLOUD_GAR_NAME_PROD }}
