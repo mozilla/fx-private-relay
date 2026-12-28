@@ -18,7 +18,8 @@ from .utils import flag_is_active_in_task
 logger = logging.getLogger("events")
 info_logger = logging.getLogger("eventsinfo")
 
-# FxA rejects a stored token with this error when it no longer accepts its scopes.
+# FxA rejects a token with "Invalid scopes" when it no longer accepts its scopes.
+# For example, if a scope is missing from the FxA Relay RP client's allowedScopes.
 # Only the user signing in again fixes it, so it is an expected state, not a bug.
 INVALID_SCOPES_ERROR = "Invalid scopes"
 
@@ -85,9 +86,9 @@ def _get_oauth2_session(social_account: SocialAccount) -> OAuth2Session:
 
     # TODO: find out why the auto_refresh and token_updater is not working
     # and instead we are manually refreshing the token at get_subscription_data_from_fxa
-    # No scope, so an automatic refresh keeps the token's original scopes. Asking
-    # for Relay's current scopes makes FxA reject tokens issued before Relay added
-    # a scope ("Invalid scopes", errno 114), and the user can't use the token at all.
+    # Don't include scope, so an automatic refresh keeps the original scopes. Including
+    # Relay's current scopes makes FxA reject tokens issued before Relay added
+    # a scope ("Invalid scopes", errno 114).
     client = OAuth2Session(
         client_id,
         token=token,
