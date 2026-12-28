@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 from django.contrib.auth.models import User
@@ -20,6 +21,7 @@ import pytest
 import responses
 from allauth.account.models import EmailAddress
 from allauth.socialaccount.models import SocialAccount, SocialApp, SocialToken
+from allauth.socialaccount.providers.fxa.views import FirefoxAccountsOAuth2Adapter
 from cryptography.hazmat.primitives.asymmetric.rsa import (
     RSAPrivateKey,
     generate_private_key,
@@ -510,6 +512,34 @@ def test_fxa_rp_events_password_change_far_future_iat(
     ]
     assert isinstance(iat_age_s := getattr(caplog.records[0], "iat_age_s"), float)
     assert -10.0 <= iat_age_s < -5.0
+
+
+def test_update_fxa_refresh_keeps_original_scopes(
+    setup_fxa_rp_events: FxaRpEventsSetupData,
+) -> None:
+    """Refreshing an expired token does not ask FxA for Relay's current scopes."""
+    token = setup_fxa_rp_events.fxa_token
+    token.expires_at = timezone.now() - timedelta(minutes=5)
+    token.save()
+    refresh = setup_fxa_rp_events.mock_responses.post(
+        FirefoxAccountsOAuth2Adapter.access_token_url,
+        json={
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "token_type": "bearer",
+            "expires_in": 3600,
+        },
+    )
+
+    response = update_fxa(setup_fxa_rp_events.fxa_acct)
+
+    assert response.status_code == 202
+    assert refresh.call_count == 1
+    sent = parse_qs(str(refresh.calls[0].request.body))
+    assert sent["grant_type"] == ["refresh_token"]
+    assert "scope" not in sent
+    token.refresh_from_db()
+    assert token.token == "new-access"
 
 
 def test_fxa_rp_events_profile_change(

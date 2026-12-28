@@ -85,9 +85,11 @@ def _get_oauth2_session(social_account: SocialAccount) -> OAuth2Session:
 
     # TODO: find out why the auto_refresh and token_updater is not working
     # and instead we are manually refreshing the token at get_subscription_data_from_fxa
+    # No scope, so an automatic refresh keeps the token's original scopes. Asking
+    # for Relay's current scopes makes FxA reject tokens issued before Relay added
+    # a scope ("Invalid scopes", errno 114), and the user can't use the token at all.
     client = OAuth2Session(
         client_id,
-        scope=settings.SOCIALACCOUNT_PROVIDERS["fxa"]["SCOPE"],
         token=token,
         auto_refresh_url=refresh_token_url,
         auto_refresh_kwargs=extra,
@@ -99,6 +101,7 @@ def _get_oauth2_session(social_account: SocialAccount) -> OAuth2Session:
 def _refresh_token(client, social_account):
     social_token = SocialToken.objects.get(account=social_account)
     # refresh user token to expand the scope to get accounts subscription data
+    client.scope = settings.SOCIALACCOUNT_PROVIDERS["fxa"]["SCOPE"]
     new_token = client.refresh_token(FirefoxAccountsOAuth2Adapter.access_token_url)
     update_social_token(social_token, new_token)
     return {"social_token": new_token, "refreshed": True}
