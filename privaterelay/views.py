@@ -31,7 +31,12 @@ from emails.utils import incr_if_enabled
 
 from .apps import PrivateRelayConfig
 from .exceptions import CannotMakeSubdomainException
-from .fxa_utils import NoSocialToken, _get_oauth2_session
+from .fxa_utils import (
+    INVALID_SCOPES_ERROR,
+    NoSocialToken,
+    _get_oauth2_session,
+    log_dead_fxa_token,
+)
 from .validators import valid_available_subdomain
 
 FXA_SCHEMA_BASE = "https://schemas.accounts.firefox.com/event"
@@ -298,8 +303,8 @@ def update_fxa_inner(
 
     try:
         client = _get_oauth2_session(social_account)
-    except NoSocialToken as e:
-        sentry_sdk.capture_exception(e)
+    except NoSocialToken:
+        log_dead_fxa_token(social_account, "no_token")
         return HttpResponse("202 Accepted", status=202)
 
     # TODO: more graceful handling of profile fetch failures
@@ -310,7 +315,10 @@ def update_fxa_inner(
         # refresh fails. Return 401 so the browser-facing profile_refresh can
         # send the user to re-authenticate. The fxa_rp_events webhook ignores
         # this return value, so its behavior is unchanged.
-        sentry_sdk.capture_exception(e)
+        if e.error == INVALID_SCOPES_ERROR:
+            log_dead_fxa_token(social_account, "invalid_scopes")
+        else:
+            sentry_sdk.capture_exception(e)
         return HttpResponse("Authentication with Mozilla Accounts failed", status=401)
 
     sentry_context["profile_status_code"] = resp.status_code

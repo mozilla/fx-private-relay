@@ -168,13 +168,18 @@ class UpdateExtraDataAndEmailTest(TestCase):
         assert ea.email == new_email
 
 
+@pytest.mark.parametrize(
+    "error, reported_to_sentry", [("Invalid scopes", False), ("Bad Request", True)]
+)
 @pytest.mark.django_db
-def test_update_fxa_returns_401_on_oauth_error() -> None:
-    """A stale-scope token failure returns 401 and is still reported to Sentry."""
+def test_update_fxa_returns_401_on_oauth_error(
+    error: str, reported_to_sentry: bool
+) -> None:
+    """An OAuth failure returns 401. A stale-scope token is not a Sentry error."""
     user = baker.make(User)
     sa: SocialAccount = baker.make(SocialAccount, user=user, provider="fxa")
     mock_client = Mock()
-    mock_client.get.side_effect = CustomOAuth2Error("Invalid scopes")
+    mock_client.get.side_effect = CustomOAuth2Error(error)
 
     with (
         patch("privaterelay.views._get_oauth2_session", return_value=mock_client),
@@ -183,7 +188,23 @@ def test_update_fxa_returns_401_on_oauth_error() -> None:
         response = update_fxa(sa)
 
     assert response.status_code == 401
-    mock_capture.assert_called_once()
+    assert mock_capture.called == reported_to_sentry
+
+
+@pytest.mark.django_db
+def test_update_fxa_no_social_token_not_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sa: SocialAccount = baker.make(SocialAccount, provider="fxa")
+
+    with patch("privaterelay.views.sentry_sdk.capture_exception") as mock_capture:
+        response = update_fxa(sa)
+
+    assert response.status_code == 202
+    mock_capture.assert_not_called()
+    assert [
+        getattr(r, "reason") for r in caplog.records if r.msg == "fxa_dead_token"
+    ] == ["no_token"]
 
 
 @pytest.mark.django_db

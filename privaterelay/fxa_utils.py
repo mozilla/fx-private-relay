@@ -11,9 +11,16 @@ from oauthlib.oauth2.rfc6749.errors import CustomOAuth2Error, TokenExpiredError
 from requests_oauthlib import OAuth2Session
 from waffle import switch_is_active
 
+from emails.utils import incr_if_enabled
+
 from .utils import flag_is_active_in_task
 
 logger = logging.getLogger("events")
+info_logger = logging.getLogger("eventsinfo")
+
+# FxA rejects a stored token with this error when it no longer accepts its scopes.
+# Only the user signing in again fixes it, so it is an expected state, not a bug.
+INVALID_SCOPES_ERROR = "Invalid scopes"
 
 
 class NoSocialToken(Exception):
@@ -28,6 +35,14 @@ class NoSocialToken(Exception):
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}("{self.uid}")'
+
+
+def log_dead_fxa_token(social_account: SocialAccount, reason: str) -> None:
+    """Record a missing or rejected FxA token without reporting it to Sentry."""
+    info_logger.info(
+        "fxa_dead_token", extra={"fxa_uid": social_account.uid, "reason": reason}
+    )
+    incr_if_enabled("fxa_dead_token", 1, tags=[f"reason:{reason}"])
 
 
 def update_social_token(
@@ -102,9 +117,9 @@ def get_subscription_data_from_fxa(social_account: SocialAccount) -> dict[str, A
 
     try:
         client = _get_oauth2_session(social_account)
-    except NoSocialToken as e:
-        sentry_sdk.capture_exception(e)
-        return {}
+    except NoSocialToken:
+        log_dead_fxa_token(social_account, "no_token")
+        return {"dead_token": True}
 
     try:
         # get detailed subscription data from FxA
@@ -118,6 +133,9 @@ def get_subscription_data_from_fxa(social_account: SocialAccount) -> dict[str, A
         sentry_sdk.capture_exception(e)
         json_resp = _refresh_token(client, social_account)
     except CustomOAuth2Error as e:
+        if e.error == INVALID_SCOPES_ERROR:
+            log_dead_fxa_token(social_account, "invalid_scopes")
+            return {"dead_token": True}
         sentry_sdk.capture_exception(e)
         json_resp = {}
     return json_resp
@@ -132,6 +150,9 @@ def get_phone_subscription_dates(social_account):
         subscription_data = get_subscription_data_from_fxa(social_account)
         if "refreshed" in subscription_data.keys():
             return None, None, None
+    if "dead_token" in subscription_data:
+        # Already logged by get_subscription_data_from_fxa
+        return None, None, None
     if "subscriptions" not in subscription_data.keys():
         # failed to get subscriptions data which may mean user never had subscription
         # and/or there is data mismatch with FxA
