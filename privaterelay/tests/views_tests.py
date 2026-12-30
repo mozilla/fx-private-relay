@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 from django.contrib.auth.models import User
@@ -20,6 +21,7 @@ import pytest
 import responses
 from allauth.account.models import EmailAddress
 from allauth.socialaccount.models import SocialAccount, SocialApp, SocialToken
+from allauth.socialaccount.providers.fxa.views import FirefoxAccountsOAuth2Adapter
 from cryptography.hazmat.primitives.asymmetric.rsa import (
     RSAPrivateKey,
     generate_private_key,
@@ -168,13 +170,18 @@ class UpdateExtraDataAndEmailTest(TestCase):
         assert ea.email == new_email
 
 
+@pytest.mark.parametrize(
+    "error, reported_to_sentry", [("Invalid scopes", False), ("Bad Request", True)]
+)
 @pytest.mark.django_db
-def test_update_fxa_returns_401_on_oauth_error() -> None:
-    """A stale-scope token failure returns 401 and is still reported to Sentry."""
+def test_update_fxa_returns_401_on_oauth_error(
+    error: str, reported_to_sentry: bool
+) -> None:
+    """An OAuth failure returns 401. A stale-scope token is not a Sentry error."""
     user = baker.make(User)
     sa: SocialAccount = baker.make(SocialAccount, user=user, provider="fxa")
     mock_client = Mock()
-    mock_client.get.side_effect = CustomOAuth2Error("Invalid scopes")
+    mock_client.get.side_effect = CustomOAuth2Error(error)
 
     with (
         patch("privaterelay.views._get_oauth2_session", return_value=mock_client),
@@ -183,7 +190,23 @@ def test_update_fxa_returns_401_on_oauth_error() -> None:
         response = update_fxa(sa)
 
     assert response.status_code == 401
-    mock_capture.assert_called_once()
+    assert mock_capture.called == reported_to_sentry
+
+
+@pytest.mark.django_db
+def test_update_fxa_no_social_token_not_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sa: SocialAccount = baker.make(SocialAccount, provider="fxa")
+
+    with patch("privaterelay.views.sentry_sdk.capture_exception") as mock_capture:
+        response = update_fxa(sa)
+
+    assert response.status_code == 202
+    mock_capture.assert_not_called()
+    assert [
+        getattr(r, "reason") for r in caplog.records if r.msg == "fxa_dead_token"
+    ] == ["no_token"]
 
 
 @pytest.mark.django_db
@@ -489,6 +512,34 @@ def test_fxa_rp_events_password_change_far_future_iat(
     ]
     assert isinstance(iat_age_s := getattr(caplog.records[0], "iat_age_s"), float)
     assert -10.0 <= iat_age_s < -5.0
+
+
+def test_update_fxa_refresh_keeps_original_scopes(
+    setup_fxa_rp_events: FxaRpEventsSetupData,
+) -> None:
+    """Refreshing an expired token does not ask FxA for Relay's current scopes."""
+    token = setup_fxa_rp_events.fxa_token
+    token.expires_at = timezone.now() - timedelta(minutes=5)
+    token.save()
+    refresh = setup_fxa_rp_events.mock_responses.post(
+        FirefoxAccountsOAuth2Adapter.access_token_url,
+        json={
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "token_type": "bearer",
+            "expires_in": 3600,
+        },
+    )
+
+    response = update_fxa(setup_fxa_rp_events.fxa_acct)
+
+    assert response.status_code == 202
+    assert refresh.call_count == 1
+    sent = parse_qs(str(refresh.calls[0].request.body))
+    assert sent["grant_type"] == ["refresh_token"]
+    assert "scope" not in sent
+    token.refresh_from_db()
+    assert token.token == "new-access"
 
 
 def test_fxa_rp_events_profile_change(

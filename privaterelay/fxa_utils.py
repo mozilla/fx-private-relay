@@ -11,9 +11,17 @@ from oauthlib.oauth2.rfc6749.errors import CustomOAuth2Error, TokenExpiredError
 from requests_oauthlib import OAuth2Session
 from waffle import switch_is_active
 
+from emails.utils import incr_if_enabled
+
 from .utils import flag_is_active_in_task
 
 logger = logging.getLogger("events")
+info_logger = logging.getLogger("eventsinfo")
+
+# FxA rejects a token with "Invalid scopes" when it no longer accepts its scopes.
+# For example, if a scope is missing from the FxA Relay RP client's allowedScopes.
+# Only the user signing in again fixes it, so it is an expected state, not a bug.
+INVALID_SCOPES_ERROR = "Invalid scopes"
 
 
 class NoSocialToken(Exception):
@@ -28,6 +36,14 @@ class NoSocialToken(Exception):
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}("{self.uid}")'
+
+
+def log_dead_fxa_token(social_account: SocialAccount, reason: str) -> None:
+    """Record a missing or rejected FxA token without reporting it to Sentry."""
+    info_logger.info(
+        "fxa_dead_token", extra={"fxa_uid": social_account.uid, "reason": reason}
+    )
+    incr_if_enabled("fxa_dead_token", 1, tags=[f"reason:{reason}"])
 
 
 def update_social_token(
@@ -70,9 +86,11 @@ def _get_oauth2_session(social_account: SocialAccount) -> OAuth2Session:
 
     # TODO: find out why the auto_refresh and token_updater is not working
     # and instead we are manually refreshing the token at get_subscription_data_from_fxa
+    # Don't include scope, so an automatic refresh keeps the original scopes. Including
+    # Relay's current scopes makes FxA reject tokens issued before Relay added
+    # a scope ("Invalid scopes", errno 114).
     client = OAuth2Session(
         client_id,
-        scope=settings.SOCIALACCOUNT_PROVIDERS["fxa"]["SCOPE"],
         token=token,
         auto_refresh_url=refresh_token_url,
         auto_refresh_kwargs=extra,
@@ -84,6 +102,7 @@ def _get_oauth2_session(social_account: SocialAccount) -> OAuth2Session:
 def _refresh_token(client, social_account):
     social_token = SocialToken.objects.get(account=social_account)
     # refresh user token to expand the scope to get accounts subscription data
+    client.scope = settings.SOCIALACCOUNT_PROVIDERS["fxa"]["SCOPE"]
     new_token = client.refresh_token(FirefoxAccountsOAuth2Adapter.access_token_url)
     update_social_token(social_token, new_token)
     return {"social_token": new_token, "refreshed": True}
@@ -102,9 +121,9 @@ def get_subscription_data_from_fxa(social_account: SocialAccount) -> dict[str, A
 
     try:
         client = _get_oauth2_session(social_account)
-    except NoSocialToken as e:
-        sentry_sdk.capture_exception(e)
-        return {}
+    except NoSocialToken:
+        log_dead_fxa_token(social_account, "no_token")
+        return {"dead_token": True}
 
     try:
         # get detailed subscription data from FxA
@@ -118,6 +137,9 @@ def get_subscription_data_from_fxa(social_account: SocialAccount) -> dict[str, A
         sentry_sdk.capture_exception(e)
         json_resp = _refresh_token(client, social_account)
     except CustomOAuth2Error as e:
+        if e.error == INVALID_SCOPES_ERROR:
+            log_dead_fxa_token(social_account, "invalid_scopes")
+            return {"dead_token": True}
         sentry_sdk.capture_exception(e)
         json_resp = {}
     return json_resp
@@ -132,6 +154,9 @@ def get_phone_subscription_dates(social_account):
         subscription_data = get_subscription_data_from_fxa(social_account)
         if "refreshed" in subscription_data.keys():
             return None, None, None
+    if "dead_token" in subscription_data:
+        # Already logged by get_subscription_data_from_fxa
+        return None, None, None
     if "subscriptions" not in subscription_data.keys():
         # failed to get subscriptions data which may mean user never had subscription
         # and/or there is data mismatch with FxA

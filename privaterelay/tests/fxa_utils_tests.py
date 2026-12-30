@@ -9,6 +9,7 @@ from django.conf import settings
 
 import pytest
 from allauth.socialaccount.models import SocialAccount
+from oauthlib.oauth2.rfc6749.errors import CustomOAuth2Error
 from waffle.testutils import override_flag, override_switch
 
 from privaterelay.fxa_utils import (
@@ -61,6 +62,20 @@ def test_get_subscription_data_uses_fxa_when_switch_inactive(
     assert called_url == expected
 
 
+@pytest.mark.django_db
+@patch(f"{MOCK_BASE}.sentry_sdk.capture_exception")
+@patch(f"{MOCK_BASE}._get_oauth2_session")
+def test_get_subscription_data_invalid_scopes_is_dead_token(
+    mock_session: MagicMock, mock_capture: MagicMock
+) -> None:
+    mock_session.return_value.get.side_effect = CustomOAuth2Error("Invalid scopes")
+
+    result = get_subscription_data_from_fxa(MagicMock(spec=SocialAccount))
+
+    assert result == {"dead_token": True}
+    mock_capture.assert_not_called()
+
+
 _phones_skip = pytest.mark.skipif(
     not settings.PHONES_ENABLED, reason="PHONES_ENABLED is False"
 )
@@ -108,6 +123,19 @@ def test_get_phone_subscription_dates_subscription_not_in_data_no_free_phone(
         "accounts_subscription_endpoint_failed",
         extra={"fxa_message": "dummy text"},
     )
+
+
+@_phones_skip
+@patch(f"{MOCK_BASE}.get_subscription_data_from_fxa")
+@patch(f"{MOCK_BASE}.logger.error")
+def test_get_phone_subscription_dates_dead_token_not_logged_as_error(
+    mocked_logger, mocked_data_from_fxa, phone_user
+):
+    social_account = SocialAccount.objects.get(user=phone_user)
+    mocked_data_from_fxa.return_value = {"dead_token": True}
+
+    assert get_phone_subscription_dates(social_account) == (None, None, None)
+    mocked_logger.assert_not_called()
 
 
 @_phones_skip
